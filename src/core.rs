@@ -45,6 +45,10 @@ impl Paths {
         }
     }
 
+    pub fn app_rules(&self) -> PathBuf {
+        self.base.join("app-colors.json")
+    }
+
     pub fn light_cape(&self) -> PathBuf {
         self.base.join("capes/local.w11concept.light.cape")
     }
@@ -67,6 +71,17 @@ pub fn load_palette(paths: &Paths) -> Result<Vec<ColorEntry>> {
         .with_context(|| format!("打开调色板失败: {}", paths.palette.display()))?;
     let entries: Vec<ColorEntry> = serde_json::from_reader(file).context("解析 palette.json 失败")?;
     Ok(entries)
+}
+
+/// 每次切换随机选一套边框：黑边 / 白边（同一颜色，两种描边）
+pub fn random_appearance() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.subsec_nanos())
+        .unwrap_or(0);
+    // subsec_nanos 实际粒度常是微秒（未位恒 0），所以先降到微秒再加 pid 混合一下
+    let mix = nanos / 1000 + std::process::id();
+    if mix % 2 == 0 { "light".to_string() } else { "dark".to_string() }
 }
 
 pub fn appearance() -> String {
@@ -698,6 +713,13 @@ pub fn current_cape() -> String {
     String::new()
 }
 
+/// 当前生效的是哪个颜色的 slug（"local.w11cursor.rotate.grape.dark" → "grape"）
+pub fn current_slug() -> Option<String> {
+    let cape = current_cape();
+    let rest = cape.strip_prefix("local.w11cursor.rotate.")?;
+    Some(rest.split('.').next()?.to_string())
+}
+
 pub fn current_index(paths: &Paths) -> Option<usize> {
     let cape = current_cape();
     if cape == "local.w11concept.pink" {
@@ -736,7 +758,7 @@ pub fn apply_index(paths: &Paths, index: usize) -> Result<usize> {
     let entry = palette
         .get(index)
         .ok_or_else(|| anyhow!("颜色索引超出范围: {index}"))?;
-    let appearance = appearance();
+    let appearance = random_appearance();
     let cape = paths.rotate_cape(&entry.slug, &appearance);
     apply_cape(&cape)?;
     write_state(paths, index)?;
@@ -754,6 +776,11 @@ pub fn apply_named(paths: &Paths, color: &str) -> Result<()> {
         "pink" => apply_cape(&paths.pink_cape()),
         "pink-dark" => apply_cape(&paths.pink_dark_cape()),
         "off" | "reset" => reset_cursor(),
+        "wallpaper" | "壁纸" => {
+            crate::wallpaper::ensure_capes(paths)?;
+            let appearance = random_appearance();
+            apply_cape(&crate::wallpaper::wallpaper_cape(paths, &appearance))
+        }
         other => {
             let palette = load_palette(paths)?;
             let index = palette
@@ -989,4 +1016,90 @@ pub fn generate_previews(paths: &Paths) -> Result<usize> {
 
     println!("generated {count} cursor previews in {}", paths.preview_dir.display());
     Ok(count)
+}
+
+
+// ---------- 按前台 App 换色 ----------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppRule {
+    pub bundle: String,
+    pub color: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppRules {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 前台 App 没有匹配规则时是否回落到某个颜色（留空 = 不动）
+    #[serde(default)]
+    pub fallback: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<AppRule>,
+}
+
+pub const DEFAULT_APP_RULES: &str = r#"{
+  "enabled": true,
+  "fallback": null,
+  "rules": [
+    { "bundle": "com.openai.codex",              "color": "lavender",  "note": "Codex → 薰衣草" },
+    { "bundle": "com.deepseek.dsh",              "color": "grape",     "note": "DeepSeek Harness → 葡萄紫" },
+    { "bundle": "com.microsoft.VSCode",          "color": "lavender",  "note": "VS Code → 薰衣草" },
+    { "bundle": "com.apple.dt.Xcode",            "color": "grape",     "note": "Xcode → 葡萄紫" },
+    { "bundle": "md.obsidian",                   "color": "taro",      "note": "Obsidian → 香芋紫" },
+    { "bundle": "com.apple.Terminal",            "color": "matcha",    "note": "终端 → 抹茶绿" },
+    { "bundle": "com.googlecode.iterm2",         "color": "matcha",    "note": "iTerm → 抹茶绿" },
+    { "bundle": "com.google.Chrome",             "color": "sky-blue",  "note": "Chrome → 天空蓝" },
+    { "bundle": "com.apple.Safari",              "color": "sky-blue",  "note": "Safari → 天空蓝" },
+    { "bundle": "com.tencent.xinWeChat",         "color": "mint",      "note": "微信 → 薄荷绿" },
+    { "bundle": "com.tencent.WeWorkMac",         "color": "celadon",   "note": "企业微信 → 青瓷" },
+    { "bundle": "com.workbuddy.workbuddy-ai",    "color": "ice-blue",  "note": "WorkBuddy → 冰蓝" },
+    { "bundle": "com.docker.docker",             "color": "lake-blue", "note": "Docker → 湖蓝" },
+    { "bundle": "com.apple.finder",              "color": "white",     "note": "访达 → 白色" },
+    { "bundle": "com.apple.Notes",               "color": "cream",     "note": "备忘录 → 奶油" },
+    { "bundle": "com.apple.iCal",                "color": "apricot",   "note": "日历 → 杏色" },
+    { "bundle": "com.apple.mail",                "color": "coral",     "note": "邮件 → 珊瑚橙" },
+    { "bundle": "org.godotengine.godot",         "color": "jade",      "note": "Godot → 翡翠" }
+  ]
+}
+"#;
+
+pub fn load_app_rules(paths: &Paths) -> Result<AppRules> {
+    let file = paths.app_rules();
+    if !file.exists() {
+        fs::write(&file, DEFAULT_APP_RULES)
+            .with_context(|| format!("写入默认规则失败：{}", file.display()))?;
+    }
+    let text = fs::read_to_string(&file)
+        .with_context(|| format!("读取规则失败：{}", file.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("解析规则失败：{}", file.display()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn frontmost_bundle() -> Option<String> {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = unsafe { NSWorkspace::sharedWorkspace() };
+    let app = unsafe { workspace.frontmostApplication() }?;
+    let bundle = unsafe { app.bundleIdentifier() }?;
+    Some(bundle.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_bundle() -> Option<String> {
+    None
+}
+
+/// 按前台 App 决定用哪个颜色；返回 Some(slug) 表示需要切换
+pub fn color_for_frontmost(paths: &Paths) -> Option<String> {
+    let rules = load_app_rules(paths).ok()?;
+    if !rules.enabled {
+        return None;
+    }
+    let bundle = frontmost_bundle()?;
+    if let Some(rule) = rules.rules.iter().find(|rule| rule.bundle == bundle) {
+        return Some(rule.color.clone());
+    }
+    rules.fallback.clone()
 }

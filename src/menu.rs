@@ -1,4 +1,5 @@
 use crate::core::{self, ColorEntry, Paths};
+use crate::hotkey;
 use anyhow::{anyhow, Result};
 use muda::{IconMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use std::collections::HashMap;
@@ -14,12 +15,67 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 #[derive(Debug)]
 enum UserEvent {
     Menu(MenuEvent),
+    /// 定时心跳：刷新菜单、检查前台 App
+    Tick,
+}
+
+static NEEDS_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 全局热键回调（在 Carbon 事件里同步执行）
+fn on_hotkey(id: u32) {
+    let paths = Paths::new();
+    let outcome = match id {
+        1 => core::rotate_next(&paths).map(|_| ()),
+        2 => {
+            if core::rotation_running() {
+                core::rotate_stop(&paths)
+            } else {
+                core::rotate_start(&paths)
+            }
+        }
+        other => {
+            eprintln!("w11cursor hotkey: 未知热键 id={other}");
+            return;
+        }
+    };
+    match &outcome {
+        Ok(()) => {
+            let cape = core::current_cape();
+            let name = cape
+                .strip_prefix("local.w11cursor.rotate.")
+                .map(|rest| rest.to_string())
+                .unwrap_or(cape.clone());
+            let message = match id {
+                1 => format!("⌃⌥C → 已切到 {name}"),
+                _ => format!(
+                    "⌃⌥⇧B → 自动轮换{}",
+                    if core::rotation_running() { "已开启" } else { "已停止" }
+                ),
+            };
+            eprintln!("w11cursor hotkey: {message}");
+            // 顶部横幅提示，按了有反馈才知道生效
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .arg("-e")
+                .arg(format!(
+                    "display notification \"{}\" with title \"光标颜色\"",
+                    message.replace('"', "")
+                ))
+                .spawn();
+        }
+        Err(error) => eprintln!("w11cursor hotkey: {error:#}"),
+    }
+    NEEDS_REFRESH.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 struct AppState {
     palette: Vec<ColorEntry>,
     current: Option<usize>,
     running: bool,
+    /// 上一次按 App 切换时用的颜色，避免重复 apply
+    last_app_color: Option<String>,
+    /// 前台 App 去抖：同一个 App 稳定停留超过这个时长才切
+    pending_bundle: Option<String>,
+    pending_since: Option<std::time::Instant>,
 }
 
 impl AppState {
@@ -160,6 +216,9 @@ fn build_menu(
     );
     menu.append(&preview)?;
 
+    let hint = MenuItem::new("快捷键：⌃⌥C 下一色 / ⌃⌥⇧B 轮换开关", false, None);
+    menu.append(&hint)?;
+
     menu.append(&PredefinedMenuItem::separator())?;
     let quit = MenuItem::with_id("quit", "退出菜单栏 App", true, None);
     menu.append(&quit)?;
@@ -254,6 +313,52 @@ fn native_palette_icon() -> Result<Icon> {
         .map_err(|error| anyhow!("生成菜单栏原生图标失败: {error}"))
 }
 
+/// 用当前颜色的圆角色块当菜单栏图标：浅色/深色菜单栏下都清晰可见，
+/// 同时本身就是“现在是什么颜色”的提示。
+fn swatch_icon(hex: &str) -> Result<Icon> {
+    let value = hex.trim_start_matches('#');
+    let parse = |start: usize| {
+        u8::from_str_radix(value.get(start..start + 2).unwrap_or("80"), 16).unwrap_or(128)
+    };
+    let (red, green, blue) = (parse(0), parse(2), parse(4));
+    let scale = 2u32;
+    let size = 18 * scale;
+    let side = size as f32;
+    let radius = 5.0 * scale as f32;
+    let border = 1.4 * scale as f32;
+    let mut image = image::RgbaImage::new(size, size);
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (radius - fx).max(fx - (side - radius)).max(0.0);
+            let dy = (radius - fy).max(fy - (side - radius)).max(0.0);
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance > radius {
+                continue;
+            }
+            let inset = radius - distance;
+            let pixel = if inset < border {
+                image::Rgba([48, 48, 54, 235])
+            } else {
+                image::Rgba([red, green, blue, 255])
+            };
+            image.put_pixel(x, y, pixel);
+        }
+    }
+    Icon::from_rgba_with_scale(image.into_raw(), size, size, scale as f64)
+        .map_err(|error| anyhow!("生成色块图标失败: {error}"))
+}
+
+fn current_swatch(state: &AppState, _paths: &Paths) -> Result<Icon> {
+    let hex = state
+        .current
+        .and_then(|index| state.palette.get(index))
+        .map(|entry| entry.hex.clone())
+        .unwrap_or_else(|| "#A0A0AA".to_string());
+    swatch_icon(&hex)
+}
+
 fn make_tray_icon() -> Result<Icon> {
     #[cfg(target_os = "macos")]
     {
@@ -306,6 +411,9 @@ pub fn run(paths: Paths) -> Result<()> {
         palette: Vec::new(),
         current: None,
         running: false,
+        last_app_color: None,
+        pending_bundle: None,
+        pending_since: None,
     };
     state.refresh(&paths);
     let appearance = core::appearance();
@@ -337,19 +445,87 @@ fn run_loop(
         let _ = proxy.send_event(UserEvent::Menu(event));
     })));
 
+    // 注册全局热键：⌃⌥C 换下一色，⌃⌥⇧B 开关自动轮换
+    match hotkey::install(
+        on_hotkey,
+        &[
+            (1, 8, hotkey::MOD_CONTROL | hotkey::MOD_OPTION), // C
+            (2, 11, hotkey::MOD_CONTROL | hotkey::MOD_OPTION | hotkey::MOD_SHIFT), // B
+        ],
+    ) {
+        Ok(()) => eprintln!("w11cursor menu: 全局热键已注册（⌃⌥C / ⌃⌥⇧B）"),
+        Err(error) => eprintln!("w11cursor menu: 热键注册失败：{error:#}"),
+    }
+
+    // 心跳线程：驱动菜单刷新 + 前台 App 检测
+    {
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            if proxy.send_event(UserEvent::Tick).is_err() {
+                break;
+            }
+        });
+    }
+
     let menu = build_menu(&state, &icons, &appearance, &paths)?;
     let tray = TrayIconBuilder::new()
         .with_tooltip("光标颜色")
         .with_autosave_name("CursorPalette")
         .with_menu(Box::new(menu))
-        .with_icon_templated(make_tray_icon()?)
+        .with_icon(current_swatch(&state, &paths).or_else(|_| make_tray_icon())?)
         .build()
         .map_err(|error| anyhow!("创建菜单栏图标失败: {error}"))?;
+    eprintln!("w11cursor menu: 状态栏图标已创建 (id={:?})", tray.id());
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::NewEvents(StartCause::Init) => {}
+            Event::NewEvents(StartCause::Init) => eprintln!("w11cursor menu: 事件循环已启动"),
+            Event::UserEvent(UserEvent::Tick) => {
+                let mut dirty =
+                    NEEDS_REFRESH.swap(false, std::sync::atomic::Ordering::SeqCst);
+                // 按前台 App 换色：前台 App 稳定 2 秒才切，且颜色已经对就不重复 apply
+                let front = core::frontmost_bundle();
+                match front {
+                    Some(bundle) => {
+                        if state.pending_bundle.as_deref() != Some(bundle.as_str()) {
+                            state.pending_bundle = Some(bundle);
+                            state.pending_since = Some(std::time::Instant::now());
+                        } else if let Some(since) = state.pending_since {
+                            if since.elapsed() >= std::time::Duration::from_secs(2) {
+                                if let Some(slug) = core::color_for_frontmost(&paths) {
+                                    let already = core::current_slug().as_deref() == Some(slug.as_str());
+                                    if !already && state.last_app_color.as_deref() != Some(slug.as_str()) {
+                                        match core::apply_named(&paths, &slug) {
+                                            Ok(()) => {
+                                                state.last_app_color = Some(slug.clone());
+                                                dirty = true;
+                                            }
+                                            Err(error) => eprintln!(
+                                                "w11cursor menu: 按 App 换色失败：{error:#}"
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        state.pending_bundle = None;
+                        state.pending_since = None;
+                    }
+                }
+                if dirty {
+                    state.refresh(&paths);
+                    if let Ok(icon) = current_swatch(&state, &paths) {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                    if let Ok(menu) = build_menu(&state, &icons, &appearance, &paths) {
+                        tray.set_menu(Some(Box::new(menu)));
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::Menu(event)) => {
                 let id = event.id().0.clone();
                 if let Err(error) =

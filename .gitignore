@@ -48,3 +48,7 @@ local.w11cursor.*.plist
 *.swp
 *~
 
+
+# Compiled Swift helper binaries (build with swiftc)
+ripple/ripple
+settings/MouseSettings

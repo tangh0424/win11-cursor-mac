@@ -57,13 +57,13 @@ const PALETTE: &[(&str, &str, &str)] = &[
     ("雾紫", "mauve", "#C8A2C8"),
 ];
 
-fn hex_rgb(value: &str) -> (f64, f64, f64) {
+pub fn hex_rgb(value: &str) -> (f64, f64, f64) {
     let value = value.trim_start_matches('#');
     let parse = |start: usize| u8::from_str_radix(&value[start..start + 2], 16).unwrap_or(0) as f64;
     (parse(0), parse(2), parse(4))
 }
 
-fn to_hex(red: f64, green: f64, blue: f64) -> String {
+pub fn to_hex(red: f64, green: f64, blue: f64) -> String {
     format!(
         "#{:02X}{:02X}{:02X}",
         red.round().clamp(0.0, 255.0) as u8,
@@ -72,7 +72,7 @@ fn to_hex(red: f64, green: f64, blue: f64) -> String {
     )
 }
 
-fn rgb_to_hsv(red: f64, green: f64, blue: f64) -> (f64, f64, f64) {
+pub fn rgb_to_hsv(red: f64, green: f64, blue: f64) -> (f64, f64, f64) {
     let max = red.max(green).max(blue);
     let min = red.min(green).min(blue);
     let delta = max - min;
@@ -89,7 +89,7 @@ fn rgb_to_hsv(red: f64, green: f64, blue: f64) -> (f64, f64, f64) {
     (hue, saturation, max)
 }
 
-fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> (f64, f64, f64) {
+pub fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> (f64, f64, f64) {
     let i = (hue * 6.0).floor();
     let f = hue * 6.0 - i;
     let p = value * (1.0 - saturation);
@@ -105,7 +105,7 @@ fn hsv_to_rgb(hue: f64, saturation: f64, value: f64) -> (f64, f64, f64) {
     }
 }
 
-fn deepen(value: &str) -> String {
+pub fn deepen(value: &str) -> String {
     let (red, green, blue) = hex_rgb(value);
     let (hue, saturation, brightness) = rgb_to_hsv(red / 255.0, green / 255.0, blue / 255.0);
     if saturation < 0.12 {
@@ -155,7 +155,51 @@ fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn tint_cape(base: &Value, identifier: &str, name: &str, fill: &str, outline: &str, anim: &str) -> Result<Value> {
+fn read_config(name: &str) -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::fs::read_to_string(
+        std::path::Path::new(&home)
+            .join("Library/Application Support/Mousecape")
+            .join(name),
+    )
+    .ok()
+    .map(|text| text.trim().to_string())
+}
+
+/// 质感风格：flat / bevel / metal（默认 metal）
+pub fn style_name() -> String {
+    read_config("cursor-style").unwrap_or_else(|| "metal".to_string())
+}
+
+/// 质感强度：优先级 环境变量 W11CURSOR_BEVEL > 配置文件 cursor-style-strength > 1.0
+pub fn style_strength() -> f32 {
+    if let Ok(value) = std::env::var("W11CURSOR_BEVEL") {
+        if let Ok(number) = value.trim().parse::<f32>() {
+            return number;
+        }
+    }
+    read_config("cursor-style-strength")
+        .and_then(|text| text.parse::<f32>().ok())
+        .unwrap_or(1.0)
+}
+
+/// 立体感强度：优先级 环境变量 W11CURSOR_BEVEL > 配置文件 bevel-strength > 1.0
+pub fn bevel_strength() -> f32 {
+    if let Ok(value) = std::env::var("W11CURSOR_BEVEL") {
+        if let Ok(number) = value.trim().parse::<f32>() {
+            return number;
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let file = std::path::Path::new(&home)
+        .join("Library/Application Support/Mousecape/bevel-strength");
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .unwrap_or(1.0)
+}
+
+pub fn tint_cape(base: &Value, identifier: &str, name: &str, fill: &str, outline: &str, anim: &str) -> Result<Value> {
     let mut cape = base.clone();
     let dict = cape
         .as_dictionary_mut()
@@ -167,6 +211,7 @@ fn tint_cape(base: &Value, identifier: &str, name: &str, fill: &str, outline: &s
     let outline = hex_rgb(outline);
     let anim = hex_rgb(anim);
     let red_keys = ["com.apple.cursor.3", "com.apple.cursor.25"];
+    let outline_rgb = (outline.0 as u8, outline.1 as u8, outline.2 as u8);
 
     let cursors = dict
         .get_mut("Cursors")
@@ -186,7 +231,20 @@ fn tint_cape(base: &Value, identifier: &str, name: &str, fill: &str, outline: &s
                 let image = image::load_from_memory(png)
                     .with_context(|| format!("解码 cursor PNG 失败: {key}"))?
                     .to_rgba8();
-                let tinted = tint_image(&image, fill, outline, anim, keep_red);
+                let mut tinted = tint_image(&image, fill, outline, anim, keep_red);
+                // 质感处理：metal=金属光泽，bevel=立体光影，flat=扁平
+                let rim = ((tinted.width() as f32) / 40.0).max(1.0);
+                let strength = style_strength();
+                match style_name().as_str() {
+                    "metal" => crate::metal::apply(&mut tinted, rim, strength),
+                    "bevel" => crate::bevel::apply(&mut tinted, rim, strength),
+                    "crisp" => crate::crisp::apply(&mut tinted, strength),
+                    "glow" => crate::fx::glow(&mut tinted, strength),
+                    "shadow" => crate::fx::shadow(&mut tinted, rim, strength),
+                    "bold" => crate::fx::bold(&mut tinted, outline_rgb, rim, strength),
+                    "wire" => crate::fx::wire(&mut tinted, outline_rgb, strength),
+                    _ => {}
+                }
                 *rep = Value::Data(encode_png(&tinted)?);
             }
         }
@@ -207,7 +265,7 @@ pub fn build(paths: &Paths) -> Result<()> {
         let light_cape = tint_cape(
             &light,
             &format!("local.w11cursor.rotate.{slug}.light"),
-            &format!("Win11 概念版 · {name}（浅色）"),
+            &format!("Win11 概念版 · {name}（黑边）"),
             hex,
             "#000000",
             &anim,
@@ -215,7 +273,7 @@ pub fn build(paths: &Paths) -> Result<()> {
         let dark_cape = tint_cape(
             &dark,
             &format!("local.w11cursor.rotate.{slug}.dark"),
-            &format!("Win11 概念版 · {name}（深色）"),
+            &format!("Win11 概念版 · {name}（白边）"),
             "#FFFFFF",
             hex,
             &anim,
